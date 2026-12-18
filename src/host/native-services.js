@@ -280,6 +280,13 @@
       hudState.serviceRootEl = null;
       hudState.serviceBackoffIdx = 0;
       hudState.serviceRetryAt = 0;
+      hudState.cloudCodeService = null;
+      hudState.rpcClient = null;
+      if (hudState.storeUnsub) { try { hudState.storeUnsub(); } catch {} hudState.storeUnsub = null; }
+      hudState.reduxStore = null;
+      if (hudState.aspUnsub) { try { hudState.aspUnsub(); } catch {} hudState.aspUnsub = null; }
+      hudState.agentStateProvider = null;
+      hudState.aspBindGen += 1;
     }
 
     // Always keep foreground conversation's ASP fresh (cheap O(1) when route/DOM unchanged)
@@ -359,6 +366,7 @@
             clearQuotaStateAndCache(curKey);
           } else {
             hudState.accountKey = curKey;
+            hudState.cachedAccountKey = curKey;
             qEstLoadAccountStores(qEstAccountHash());
           }
         }

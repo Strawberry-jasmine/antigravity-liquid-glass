@@ -1,5 +1,6 @@
 // Standalone Liquid Glass CDP CLI (Zero npm dependencies, Node >= 22)
 // Uses shared lib/cdp.mjs transport and .runtime/ state files.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
@@ -20,6 +21,7 @@ import {
   listEligiblePages,
   cdpCall,
   cdpEval,
+  checkDaemonProcess,
   isDaemonProcess,
   readControlState,
   writeControlState,
@@ -34,7 +36,8 @@ function readDaemonStatus() {
     const n = Number.parseInt(fs.readFileSync(PID_PATH, 'utf8').trim(), 10);
     if (Number.isFinite(n)) pid = n;
   }
-  const alive = pid ? isDaemonProcess(pid) : false;
+  const procState = pid ? checkDaemonProcess(pid) : 'dead';
+  const alive = procState === 'alive';
   let state = null;
   if (fs.existsSync(STATE_PATH)) {
     try { state = JSON.parse(fs.readFileSync(STATE_PATH, 'utf8')); } catch {}
@@ -42,6 +45,7 @@ function readDaemonStatus() {
   return {
     pid,
     alive,
+    procState,
     daemonPath: DAEMON_PATH,
     runtimeDir: RUNTIME_DIR,
     control: readControlState(),
@@ -75,13 +79,16 @@ async function handleDaemonCmd(sub = 'status') {
   if (sub === 'status') return readDaemonStatus();
   if (sub === 'stop') {
     const cur = readDaemonStatus();
+    if (cur.procState === 'unknown') {
+      return { stopped: false, indeterminate: true, pid: cur.pid, error: 'Unable to verify daemon process identity safely; PID file preserved.' };
+    }
     if (!cur.alive || !cur.pid) {
       try { if (fs.existsSync(PID_PATH)) fs.unlinkSync(PID_PATH); } catch {}
       return { stopped: true, wasRunning: false };
     }
     try { process.kill(cur.pid, 'SIGTERM'); } catch {}
     await new Promise((r) => setTimeout(r, 350));
-    if (isDaemonProcess(cur.pid)) {
+    if (checkDaemonProcess(cur.pid) === 'alive') {
       try { process.kill(cur.pid, 'SIGKILL'); } catch {}
     }
     try { if (fs.existsSync(PID_PATH)) fs.unlinkSync(PID_PATH); } catch {}
@@ -90,6 +97,9 @@ async function handleDaemonCmd(sub = 'status') {
   if (sub === 'start') {
     const cur = readDaemonStatus();
     if (cur.alive) return { started: false, alreadyRunning: true, ...cur };
+    if (cur.procState === 'unknown') {
+      return { started: false, indeterminate: true, ...cur, error: 'Existing PID could not be verified; refusing to start duplicate daemon.' };
+    }
     let childPid = null;
     if (process.platform === 'win32') {
       try {
@@ -115,7 +125,9 @@ async function handleDaemonCmd(sub = 'status') {
         return { started: true, ...st };
       }
     }
-    return { started: true, ...readDaemonStatus() };
+    const finalSt = readDaemonStatus();
+    const ok = Boolean(finalSt.alive && finalSt.state?.pid === childPid && finalSt.state?.status !== 'stopped');
+    return { started: ok, ...(ok ? {} : { error: 'daemon_not_ready' }), ...finalSt };
   }
   if (sub === 'restart') {
     await handleDaemonCmd('stop');
@@ -125,8 +137,8 @@ async function handleDaemonCmd(sub = 'status') {
 }
 
 async function runOnAllPages(expression, awaitPromise = false, timeoutMs = 15000) {
-  const { port } = readActivePort();
-  const pages = await listEligiblePages(port);
+  const { port, guid } = readActivePort();
+  const pages = await listEligiblePages(port, guid);
   if (pages.length === 0) {
     throw new Error(`No eligible Antigravity page targets found on CDP port ${port}`);
   }
@@ -244,7 +256,16 @@ async function runDoctor() {
   if (fs.existsSync(BUILD_SCRIPT_PATH)) {
     try {
       const b = buildPayload({ checkOnly: true });
-      add('modular_build_check', b.ok, { modules: b.modules, version: b.version, sha256: b.sha256 });
+      const diskCode = fs.readFileSync(PAYLOAD_PATH, 'utf8').replace(/\r\n/g, '\n');
+      const diskSha = crypto.createHash('sha256').update(diskCode).digest('hex').slice(0, 12);
+      const inSync = diskSha === b.sha256;
+      add('modular_build_check', Boolean(b.ok && inSync), {
+        modules: b.modules,
+        version: b.version,
+        sha256: b.sha256,
+        diskSha256: diskSha,
+        inSync,
+      });
     } catch (err) {
       add('modular_build_check', false, err.message);
     }
@@ -303,8 +324,8 @@ async function runSelfTest() {
   const steps = [];
   const rec = (name, ok, detail) => steps.push({ name, ok: Boolean(ok), detail });
 
-  const { port } = readActivePort();
-  const pages = await listEligiblePages(port);
+  const { port, guid } = readActivePort();
+  const pages = await listEligiblePages(port, guid);
   if (pages.length === 0) throw new Error(`No eligible Antigravity page targets on port ${port}`);
   const wsUrl = pages[0].webSocketDebuggerUrl;
 
@@ -368,22 +389,29 @@ async function runSelfTest() {
   const bridgeCheck = await cdpEval(wsUrl, '(() => ({ hostBridge: Boolean(window.__AG_LG?.getStatus?.().hostBridge), hostEditor: window.__AG_LG?.getStatus?.().hostEditor || null, claimLeak: typeof window.__AG_LG_CLAIM_BRIDGE, nativeReveal: typeof window.electronNative?.revealInFilePicker }))()', false, 6000);
   rec('host_bridge_zero_leak', Boolean(bridgeCheck.hostBridge && bridgeCheck.claimLeak === 'undefined' && bridgeCheck.nativeReveal === 'function'), bridgeCheck);
 
-  // 4d. Static URI security matrix (18 cases against src/features/ctx-menu.js)
+  // 4d. Static URI security matrix (24 cases against src/features/ctx-menu.js allowlist)
   try {
     const ctxSrc = fs.readFileSync(path.join(ROOT_DIR, 'src', 'features', 'ctx-menu.js'), 'utf8');
-    const constPart = ctxSrc.slice(ctxSrc.indexOf('const CLIENT_BLOCKED_OPEN_EXTS'), ctxSrc.indexOf('// Private closure-isolated'));
+    const constPart = ctxSrc.slice(ctxSrc.indexOf('const CLIENT_ALLOWED_OPEN_EXTS'), ctxSrc.indexOf('// Private closure-isolated'));
     const fnPart = ctxSrc.slice(ctxSrc.indexOf('function parseLocalFileUri'), ctxSrc.indexOf('function computeWorkspaceRelativePath'));
     const parseLocalFileUri = new Function(`${constPart}\n${fnPart}\nreturn parseLocalFileUri;`)();
     const cases = [
       { n: 'encoded_colon_hash', u: 'file:///c%3A/Users/Alice/doc.md#L10-L20', ok: true, blk: false, line: 10 },
       { n: 'unicode_special', u: 'file:///c%3A/Users/Alice/' + encodeURIComponent("测试 & (1) 'a,b' $x [2].txt"), ok: true, blk: false },
+      { n: 'pdf_allowed', u: 'file:///c%3A/Users/Alice/report.pdf', ok: true, blk: false },
+      { n: 'docx_allowed', u: 'file:///c%3A/Users/Alice/paper.docx', ok: true, blk: false },
       { n: 'js_blocked_ed_ok', u: 'file:///c%3A/Users/Alice/app.js', ok: true, blk: true, ed: true },
       { n: 'mjs_blocked_ed_ok', u: 'file:///c%3A/Users/Alice/daemon.mjs', ok: true, blk: true, ed: true },
       { n: 'py_blocked_ed_ok', u: 'file:///c%3A/Users/Alice/run.py', ok: true, blk: true, ed: true },
+      { n: 'pyc_blocked', u: 'file:///c%3A/Users/Alice/run.pyc', ok: true, blk: true },
+      { n: 'wsc_blocked', u: 'file:///c%3A/Users/Alice/evil.wsc', ok: true, blk: true },
+      { n: 'msix_blocked', u: 'file:///c%3A/Users/Alice/pkg.msix', ok: true, blk: true },
+      { n: 'docm_macro_blocked', u: 'file:///c%3A/Users/Alice/macro.docm', ok: true, blk: true },
       { n: 'ps1_blocked_ed_ok', u: 'file:///c%3A/Users/Alice/run.ps1', ok: true, blk: true, ed: true },
       { n: 'exe_blocked_ed_no', u: 'file:///c%3A/Users/Alice/tool.exe', ok: true, blk: true, ed: false },
       { n: 'iso_blocked', u: 'file:///c%3A/Users/Alice/disk.iso', ok: true, blk: true },
       { n: 'theme_blocked', u: 'file:///c%3A/Users/Alice/evil.theme', ok: true, blk: true },
+      { n: 'extensionless_blocked', u: 'file:///c%3A/Users/Alice/Makefile', ok: true, blk: true, ed: true },
       { n: 'unc_host', u: 'file://evil-server/share/a.txt', ok: false },
       { n: 'five_slash_unc', u: 'file://///evil-server/share/a.txt', ok: false },
       { n: 'four_slash_unc', u: 'file:////evil-server/share/a.txt', ok: false },
@@ -560,6 +588,9 @@ async function main() {
     out = { port, title: target.title, saved: path.resolve(outPath), bytes: fs.statSync(outPath).size, clip: params.clip || null };
   } else if (cmd === 'daemon') {
     out = await handleDaemonCmd(arg1 || 'status');
+    if (out?.error || (arg1 === 'start' && !out?.started && !out?.alreadyRunning)) {
+      process.exitCode = 1;
+    }
   } else if (cmd === 'eval') {
     if (!arg1) throw new Error('Usage: node cli.mjs eval <jsExpr>');
     out = await runOnAllPages(arg1, true, 15000);

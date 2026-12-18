@@ -4,7 +4,7 @@
   'use strict';
   const NS = '__AG_LG';
   const LEGACY_NS = '__AG_LG_PROTO';
-  const VERSION = '1.0.0';
+  const VERSION = '1.0.1';
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const STYLE_ID = 'ag-lg-proto-style';
   const SVG_ID = 'ag-lg-proto-svg';
@@ -109,7 +109,7 @@
       ctxOpenEditor: '在外部编辑器打开',
       ctxOpenBrowser: '用系统默认浏览器打开',
       ctxBlockedMeta: '已拦截',
-      ctxBlockedTip: '出于安全原因禁止直接运行可执行或脚本文件，请改用「在文件夹中显示」或「在外部编辑器打开」',
+      ctxBlockedTip: '出于安全原因仅支持直接打开常见文档/媒体文件，其它类型请改用「在文件夹中显示」或「在外部编辑器打开」',
       ctxBridgeOffMeta: '守护未连',
       ctxBridgeOffTip: 'Liquid Glass 伴生守护进程未连接，请运行 node cli.mjs daemon start',
       ctxNoEditorMeta: '未检测到',
@@ -122,7 +122,7 @@
       toastOpening: '正在用默认应用打开 · {name}',
       toastOpeningEditor: '正在用 {editor} 打开 · {name}',
       toastFileNotFound: '文件不存在或已移动 · {name}',
-      toastOpenBlocked: '已拦截可执行/脚本文件，请使用「在文件夹中显示」或「在外部编辑器打开」',
+      toastOpenBlocked: '已拦截非安全白名单文件，请使用「在文件夹中显示」或「在外部编辑器打开」',
       toastOpenNoAssoc: '该文件类型未关联默认应用 · {name}',
       toastOpenFailed: '无法用默认应用打开 · {name}',
       toastOpenEditorFailed: '无法用外部编辑器打开 · {name}',
@@ -200,7 +200,7 @@
       ctxOpenEditor: 'Open in Editor',
       ctxOpenBrowser: 'Open in Default Browser',
       ctxBlockedMeta: 'Blocked',
-      ctxBlockedTip: 'Executable or script files are blocked for safety; use Reveal or Open in Editor instead',
+      ctxBlockedTip: 'Only safe document/media types can open directly; use Reveal or Open in Editor instead',
       ctxBridgeOffMeta: 'Offline',
       ctxBridgeOffTip: 'Companion daemon disconnected; run node cli.mjs daemon start',
       ctxNoEditorMeta: 'No Editor',
@@ -213,7 +213,7 @@
       toastOpening: 'Opening with default app · {name}',
       toastOpeningEditor: 'Opening in {editor} · {name}',
       toastFileNotFound: 'File not found · {name}',
-      toastOpenBlocked: 'Blocked executable/script; use Reveal or Open in Editor',
+      toastOpenBlocked: 'Blocked non-allowlisted file type; use Reveal or Open in Editor',
       toastOpenNoAssoc: 'No default app associated · {name}',
       toastOpenFailed: 'Failed to open file · {name}',
       toastOpenEditorFailed: 'Failed to open in editor · {name}',

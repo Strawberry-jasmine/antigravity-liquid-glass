@@ -12,20 +12,13 @@
   let ctxKbdIndex = -1;
   let ctxItemActions = new WeakMap();
 
-  const CLIENT_BLOCKED_OPEN_EXTS = new Set([
-    '.exe', '.com', '.bat', '.cmd', '.ps1', '.psm1', '.psd1', '.ps1xml',
-    '.vbs', '.vbe', '.js', '.jse', '.cjs', '.mjs', '.wsf', '.wsh', '.ws',
-    '.hta', '.scr', '.pif', '.lnk', '.url', '.reg', '.inf', '.msi', '.msp',
-    '.mst', '.msc', '.cpl', '.jar', '.appref-ms', '.application', '.scf',
-    '.settingcontent-ms', '.library-ms', '.search-ms', '.chm', '.xll',
-    '.gadget', '.diagcab', '.rdp', '.theme', '.themepack', '.desktopthemepack',
-    '.iso', '.img', '.vhd', '.vhdx', '.py', '.pyw', '.pyz', '.pl', '.rb',
-    '.sh', '.bash', '.zsh', '.ksh', '.csh', '.fish', '.awk', '.dll', '.sys',
-    '.drv', '.ocx', '.ax', '.ade', '.adp', '.app', '.bas', '.crt', '.der',
-    '.fxp', '.hlp', '.ins', '.isp', '.its', '.mad', '.maf', '.mag', '.mam',
-    '.maq', '.mar', '.mas', '.mat', '.mau', '.mav', '.maw', '.mda', '.mdb',
-    '.mde', '.mdt', '.mdw', '.mdz', '.ops', '.pcd', '.prf', '.prg', '.pst',
-    '.shb', '.shs', '.vsmacros', '.vsw',
+  // Mirrors daemon.mjs ALLOWED_OPEN_EXTS (conservative safe document/media allowlist).
+  const CLIENT_ALLOWED_OPEN_EXTS = new Set([
+    '.pdf', '.txt', '.md', '.markdown', '.mdx', '.csv', '.tsv', '.log',
+    '.json', '.jsonc', '.yaml', '.yml', '.xml', '.toml', '.ini', '.rtf', '.epub', '.tex', '.bib',
+    '.docx', '.xlsx', '.pptx', '.odt', '.ods', '.odp',
+    '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.tif', '.tiff', '.avif',
+    '.mp4', '.webm', '.mkv', '.mov', '.avi', '.mp3', '.wav', '.flac', '.ogg', '.m4a',
   ]);
   const CTX_CTRL_OR_BIDI_RE = /[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
   const CTX_WIN_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
@@ -39,7 +32,7 @@
     '.gitignore', '.editorconfig', '.npmrc',
   ]);
 
-  // Private closure-isolated CDP host bridge (claimed once by daemon.mjs and immediately deleted from window)
+  // Private closure-isolated CDP host bridge (attached strictly via lexical __AG_LG_ATTACH, zero window global)
   const hostBridge = {
     connected: false,
     disposed: false,
@@ -47,6 +40,7 @@
     nextId: 1,
     queue: [],
     waiter: null,
+    waiterTimer: 0,
     inflight: new Map(), // id -> { resolve, timer }
   };
 
@@ -58,22 +52,33 @@
     return hostBridge.editorName || '';
   }
 
-  function disposeHostBridge() {
-    hostBridge.disposed = true;
-    hostBridge.connected = false;
-    hostBridge.editorName = '';
-    try { delete window.__AG_LG_CLAIM_BRIDGE; } catch {}
+  function clearHostBridgeWaiter(payload = { closed: true }) {
+    if (hostBridge.waiterTimer) {
+      clearTimeout(hostBridge.waiterTimer);
+      hostBridge.waiterTimer = 0;
+    }
     if (hostBridge.waiter) {
       const fn = hostBridge.waiter;
       hostBridge.waiter = null;
-      try { fn({ closed: true }); } catch {}
+      try { fn(payload); } catch {}
     }
+  }
+
+  function detachHostBridge() {
+    hostBridge.connected = false;
+    hostBridge.editorName = '';
+    clearHostBridgeWaiter({ closed: true });
     hostBridge.queue.length = 0;
     for (const entry of hostBridge.inflight.values()) {
       clearTimeout(entry.timer);
-      try { entry.resolve({ ok: false, code: 'disposed' }); } catch {}
+      try { entry.resolve({ ok: false, code: 'bridge_offline' }); } catch {}
     }
     hostBridge.inflight.clear();
+  }
+
+  function disposeHostBridge() {
+    hostBridge.disposed = true;
+    detachHostBridge();
   }
 
   function requestHostFileAction(op, fsPath, timeoutMs = 10000, extra = null) {
@@ -89,44 +94,53 @@
       hostBridge.inflight.set(id, { resolve, timer });
       const msg = extra && typeof extra === 'object' ? { id, op, fsPath, ...extra } : { id, op, fsPath };
       if (hostBridge.waiter) {
-        const fn = hostBridge.waiter;
-        hostBridge.waiter = null;
-        fn(msg);
+        clearHostBridgeWaiter(msg);
       } else {
         hostBridge.queue.push(msg);
       }
     });
   }
 
-  try {
-    Object.defineProperty(window, '__AG_LG_CLAIM_BRIDGE', {
-      configurable: true,
-      enumerable: false,
-      writable: false,
-      value: (meta) => {
-        try { delete window.__AG_LG_CLAIM_BRIDGE; } catch {}
-        if (hostBridge.disposed || hostBridge.connected) return null;
-        hostBridge.connected = true;
-        hostBridge.editorName = typeof meta?.editorName === 'string' ? meta.editorName.slice(0, 32) : '';
-        return {
-          take() {
-            if (hostBridge.disposed) return Promise.resolve({ closed: true });
-            if (hostBridge.queue.length > 0) return Promise.resolve(hostBridge.queue.shift());
-            return new Promise((resolve) => {
-              hostBridge.waiter = resolve;
-            });
-          },
-          reply(id, payload) {
-            const entry = hostBridge.inflight.get(id);
-            if (!entry) return false;
-            hostBridge.inflight.delete(id);
-            clearTimeout(entry.timer);
-            entry.resolve(payload && typeof payload === 'object' ? payload : { ok: false, code: 'bad_reply' });
-            return true;
-          },
-        };
+  function claimHostBridge(meta) {
+    if (hostBridge.disposed || hostBridge.connected) return null;
+    hostBridge.connected = true;
+    hostBridge.editorName = typeof meta?.editorName === 'string' ? meta.editorName.slice(0, 32) : '';
+    return {
+      take(waitMs = 25000) {
+        if (hostBridge.disposed || !hostBridge.connected) return Promise.resolve({ closed: true });
+        if (hostBridge.queue.length > 0) return Promise.resolve(hostBridge.queue.shift());
+        return new Promise((resolve) => {
+          clearHostBridgeWaiter({ noop: true });
+          hostBridge.waiter = resolve;
+          const ms = Number.isFinite(waitMs) && waitMs >= 1000 ? Math.min(waitMs, 60000) : 25000;
+          hostBridge.waiterTimer = setTimeout(() => {
+            hostBridge.waiterTimer = 0;
+            if (hostBridge.waiter === resolve) {
+              hostBridge.waiter = null;
+              resolve({ noop: true });
+            }
+          }, ms);
+        });
       },
-    });
+      reply(id, payload) {
+        const entry = hostBridge.inflight.get(id);
+        if (!entry) return false;
+        hostBridge.inflight.delete(id);
+        clearTimeout(entry.timer);
+        entry.resolve(payload && typeof payload === 'object' ? payload : { ok: false, code: 'bad_reply' });
+        return true;
+      },
+      close() {
+        detachHostBridge();
+        return true;
+      },
+    };
+  }
+
+  try {
+    if (typeof __AG_LG_ATTACH === 'function') {
+      __AG_LG_ATTACH(claimHostBridge);
+    }
   } catch {}
 
   function parseLocalFileUri(rawUri) {
@@ -192,7 +206,7 @@
     const basename = decodedSegs.length ? decodedSegs[decodedSegs.length - 1] : `${drive}\\`;
     const dotIdx = basename.lastIndexOf('.');
     const ext = dotIdx > 0 ? basename.slice(dotIdx).toLowerCase() : '';
-    const openBlocked = Boolean(ext && CLIENT_BLOCKED_OPEN_EXTS.has(ext));
+    const openBlocked = !(ext && CLIENT_ALLOWED_OPEN_EXTS.has(ext));
     const canOpenEditor = Boolean(decodedSegs.length && (EDITOR_FRIENDLY_EXTS.has(ext) || (!ext && basename && !basename.endsWith('\\'))));
     let line = 0;
     let lineLabel = '';

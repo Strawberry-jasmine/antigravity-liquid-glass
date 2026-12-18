@@ -258,7 +258,6 @@
       const runSave = () => {
         if (state.destroyed) return;
         if (qEstState.dirtyLedger) {
-          qEstState.dirtyLedger = false;
           qEstPruneStores();
           try {
             let str = JSON.stringify(qEstState.ledgerStore);
@@ -271,12 +270,13 @@
               }
             }
             window.localStorage?.setItem(USAGE_LEDGER_KEY, str);
+            qEstState.dirtyLedger = false;
           } catch {}
         }
         if (qEstState.dirtyCal) {
-          qEstState.dirtyCal = false;
           try {
             window.localStorage?.setItem(QUOTA_CAL_KEY, JSON.stringify(qEstState.calStore));
+            qEstState.dirtyCal = false;
           } catch {}
         }
       };

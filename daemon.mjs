@@ -20,13 +20,27 @@ import {
   writeJsonAtomic,
   discoverLiveCdp,
   CdpSessionPool,
-  isDaemonProcess,
+  checkDaemonProcess,
   isAntigravityProcessRunning,
   readControlState,
 } from './lib/cdp.mjs';
 
 stripProxyEnv(process.env);
 ensureRuntimeDir();
+
+const NODE_MAJOR = Number.parseInt(process.versions.node.split('.')[0], 10);
+if (!Number.isFinite(NODE_MAJOR) || NODE_MAJOR < 22 || typeof WebSocket !== 'function') {
+  try {
+    writeJsonAtomic(STATE_PATH, {
+      pid: process.pid,
+      status: 'node-version-unsupported',
+      nodeVersion: process.versions.node,
+      hint: 'Antigravity Liquid Glass requires Node.js >= 22 (with native WebSocket).',
+      updatedAt: new Date().toISOString(),
+    });
+  } catch {}
+  process.exit(1);
+}
 
 const POLL_HEALTHY_MS = 3000;
 const POLL_WAITING_MS = 1500;
@@ -38,25 +52,19 @@ const MAX_LOG_BYTES = 256 * 1024;
 const FS_IO_TIMEOUT_MS = 2500;
 const ACTION_DEDUP_MS = 1000;
 
-const BLOCKED_OPEN_EXTS = new Set([
-  '.exe', '.com', '.bat', '.cmd', '.ps1', '.psm1', '.psd1', '.ps1xml',
-  '.vbs', '.vbe', '.js', '.jse', '.cjs', '.mjs', '.wsf', '.wsh', '.ws',
-  '.hta', '.scr', '.pif', '.lnk', '.url', '.reg', '.inf', '.msi', '.msp',
-  '.mst', '.msc', '.cpl', '.jar', '.appref-ms', '.application', '.scf',
-  '.settingcontent-ms', '.library-ms', '.search-ms', '.chm', '.xll',
-  '.gadget', '.diagcab', '.rdp', '.theme', '.themepack', '.desktopthemepack',
-  '.iso', '.img', '.vhd', '.vhdx', '.py', '.pyw', '.pyz', '.pl', '.rb',
-  '.sh', '.bash', '.zsh', '.ksh', '.csh', '.fish', '.awk', '.dll', '.sys',
-  '.drv', '.ocx', '.ax', '.ade', '.adp', '.app', '.bas', '.crt', '.der',
-  '.fxp', '.hlp', '.ins', '.isp', '.its', '.mad', '.maf', '.mag', '.mam',
-  '.maq', '.mar', '.mas', '.mat', '.mau', '.mav', '.maw', '.mda', '.mdb',
-  '.mde', '.mdt', '.mdw', '.mdz', '.ops', '.pcd', '.prf', '.prg', '.pst',
-  '.shb', '.shs', '.vsmacros', '.vsw',
+const BRIDGE_POLL_MS = 25000;
+
+// Conservative safe document/media allowlist for "Open with default app" (UseShellExecute=true).
+// Executables, scripts (.py/.pyc/.wsc/.ps1/.js/.vbs/...), installers (.msi/.msu/.msix),
+// macro-enabled Office (.docm/.xlsm/.pptm), HTML/SVG, directories and extensionless files
+// are intentionally excluded and routed to "Reveal in Folder" or "Open in External Editor".
+const ALLOWED_OPEN_EXTS = new Set([
+  '.pdf', '.txt', '.md', '.markdown', '.mdx', '.csv', '.tsv', '.log',
+  '.json', '.jsonc', '.yaml', '.yml', '.xml', '.toml', '.ini', '.rtf', '.epub', '.tex', '.bib',
+  '.docx', '.xlsx', '.pptx', '.odt', '.ods', '.odp',
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico', '.tif', '.tiff', '.avif',
+  '.mp4', '.webm', '.mkv', '.mov', '.avi', '.mp3', '.wav', '.flac', '.ogg', '.m4a',
 ]);
-for (const ext of String(process.env.PATHEXT || '').split(';')) {
-  const clean = ext.trim().toLowerCase();
-  if (clean.startsWith('.') && clean.length > 1) BLOCKED_OPEN_EXTS.add(clean);
-}
 
 const CTRL_OR_BIDI_RE = /[\x00-\x1f\x7f\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 const WIN_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
@@ -167,9 +175,10 @@ async function validateLocalFileForOp(rawPath, op) {
   const isFile = st.isFile();
   const isDir = st.isDirectory();
   if (!isFile && !isDir) return { ok: false, code: 'unsupported_type' };
-  if (op === 'open' && isFile) {
+  if (op === 'open') {
+    if (!isFile) return { ok: false, code: 'blocked_ext', ext: '' };
     const ext = path.win32.extname(realPath.replace(/[. ]+$/, '')).toLowerCase();
-    if (ext && BLOCKED_OPEN_EXTS.has(ext)) {
+    if (!ext || !ALLOWED_OPEN_EXTS.has(ext)) {
       return { ok: false, code: 'blocked_ext', ext };
     }
   }
@@ -350,9 +359,12 @@ function acquireSingleInstanceLock() {
       if (err?.code !== 'EEXIST') return;
       let oldPid = NaN;
       try { oldPid = Number.parseInt(fs.readFileSync(PID_PATH, 'utf8').trim(), 10); } catch {}
-      if (oldPid && oldPid !== process.pid && isDaemonProcess(oldPid)) {
-        console.error(`Liquid Glass daemon already running (PID ${oldPid})`);
-        process.exit(0);
+      if (oldPid && oldPid !== process.pid) {
+        const procState = checkDaemonProcess(oldPid);
+        if (procState === 'alive' || procState === 'unknown') {
+          console.error(`Liquid Glass daemon already running or indeterminate (PID ${oldPid}, state=${procState})`);
+          process.exit(0);
+        }
       }
       try { fs.unlinkSync(PID_PATH); } catch {}
     }
@@ -378,26 +390,20 @@ function stopBridgeLoop(tKey) {
   if (!b) return;
   b.active = false;
   bridgeLoops.delete(tKey);
+  if (b.objectId && b.wsUrl) {
+    sessionPool.call(b.wsUrl, 'Runtime.callFunctionOn', {
+      objectId: b.objectId,
+      functionDeclaration: 'function() { try { if (typeof this.close === "function") this.close(); } catch {} }',
+      returnByValue: true,
+    }, 1500).catch(() => {});
+  }
 }
 
 function stopAllBridgeLoops() {
   for (const k of [...bridgeLoops.keys()]) stopBridgeLoop(k);
 }
 
-async function claimAndStartBridge(tKey, wsUrl) {
-  if (shuttingDown || bridgeLoops.has(tKey)) return false;
-  let objectId = null;
-  const editorInfo = detectSafeEditor();
-  const claimMeta = JSON.stringify({ editorName: editorInfo?.name || '' });
-  try {
-    const res = await sessionPool.call(wsUrl, 'Runtime.evaluate', {
-      expression: `typeof window.__AG_LG_CLAIM_BRIDGE === "function" ? window.__AG_LG_CLAIM_BRIDGE(${claimMeta}) : null`,
-      returnByValue: false,
-    }, 5000);
-    objectId = res?.result?.objectId || null;
-  } catch {
-    return false;
-  }
+function startBridgeLoop(tKey, wsUrl, objectId) {
   if (!objectId || shuttingDown || bridgeLoops.has(tKey)) {
     if (objectId) {
       sessionPool.call(wsUrl, 'Runtime.releaseObject', { objectId }, 2000).catch(() => {});
@@ -412,13 +418,14 @@ async function claimAndStartBridge(tKey, wsUrl) {
       while (!shuttingDown && loopState.active && bridgeLoops.get(tKey) === loopState) {
         const res = await sessionPool.call(wsUrl, 'Runtime.callFunctionOn', {
           objectId,
-          functionDeclaration: 'function() { return this.take(); }',
+          functionDeclaration: `function() { return this.take(${BRIDGE_POLL_MS}); }`,
           awaitPromise: true,
           returnByValue: true,
-        }, 0);
+        }, BRIDGE_POLL_MS + 8000);
         if (!loopState.active || shuttingDown || bridgeLoops.get(tKey) !== loopState) break;
         const req = res?.result?.value;
         if (!req || req.closed) break;
+        if (req.noop) continue;
         const reply = await handleHostFileAction(req);
         if (!loopState.active || shuttingDown || bridgeLoops.get(tKey) !== loopState) break;
         await sessionPool.call(wsUrl, 'Runtime.callFunctionOn', {
@@ -434,10 +441,64 @@ async function claimAndStartBridge(tKey, wsUrl) {
       }
     } finally {
       if (bridgeLoops.get(tKey) === loopState) bridgeLoops.delete(tKey);
+      sessionPool.call(wsUrl, 'Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: 'function() { try { if (typeof this.close === "function") this.close(); } catch {} }',
+        returnByValue: true,
+      }, 1500).catch(() => {});
       sessionPool.call(wsUrl, 'Runtime.releaseObject', { objectId }, 2000).catch(() => {});
     }
   })();
   return true;
+}
+
+async function injectAndAttachBridge(tKey, wsUrl, payloadCode) {
+  stopBridgeLoop(tKey);
+  const editorInfo = detectSafeEditor();
+  const claimMeta = JSON.stringify({ editorName: editorInfo?.name || '' });
+  // Lexical closure injection: passes private __AG_LG_ATTACH strictly inside a local IIFE scope
+  // with zero window global exposure, then returns { status, bridge } as a remote object.
+  const exprCode = String(payloadCode || '').trim().replace(/;+\s*$/, '');
+  const wrappedExpr = `(() => {
+    let __agFactory = null;
+    const __agStatus = ((__AG_LG_ATTACH) => {
+      return (\n${exprCode}\n);
+    })((fn) => { if (typeof fn === 'function' && !__agFactory) __agFactory = fn; });
+    const __agBridge = typeof __agFactory === 'function' ? __agFactory(${claimMeta}) : null;
+    return { status: __agStatus, bridge: __agBridge };
+  })()`;
+  const evalRes = await sessionPool.call(wsUrl, 'Runtime.evaluate', {
+    expression: wrappedExpr,
+    returnByValue: false,
+    awaitPromise: false,
+  }, 12000);
+  const exc = evalRes?.exceptionDetails;
+  const bundleObjId = evalRes?.result?.objectId || null;
+  if (exc) {
+    if (bundleObjId) sessionPool.call(wsUrl, 'Runtime.releaseObject', { objectId: bundleObjId }, 2000).catch(() => {});
+    throw new Error(`Runtime exception: ${exc.exception?.description || exc.text}`);
+  }
+  if (!bundleObjId) return { status: null, bridgeOk: false };
+  let status = null;
+  let bridgeObjId = null;
+  try {
+    const stRes = await sessionPool.call(wsUrl, 'Runtime.callFunctionOn', {
+      objectId: bundleObjId,
+      functionDeclaration: 'function() { return this.status || null; }',
+      returnByValue: true,
+    }, 5000);
+    status = stRes?.result?.value || null;
+    const brRes = await sessionPool.call(wsUrl, 'Runtime.callFunctionOn', {
+      objectId: bundleObjId,
+      functionDeclaration: 'function() { return this.bridge || null; }',
+      returnByValue: false,
+    }, 5000);
+    bridgeObjId = brRes?.result?.objectId || null;
+  } finally {
+    sessionPool.call(wsUrl, 'Runtime.releaseObject', { objectId: bundleObjId }, 2000).catch(() => {});
+  }
+  const bridgeOk = bridgeObjId ? startBridgeLoop(tKey, wsUrl, bridgeObjId) : false;
+  return { status, bridgeOk };
 }
 let unreachableSince = 0;
 let lastHostCheckAt = 0;
@@ -535,11 +596,11 @@ async function pollOnce() {
       const hostRunning = await isAntigravityProcessRunning();
       if (hostRunning) {
         status = 'host-missing-cdp-flag';
-        hint = 'Antigravity.exe is running without reachable TCP CDP port (reopen via taskbar shortcut or launch-antigravity-cdp.cmd).';
+        hint = 'Antigravity.exe is running without CDP enabled. Fully quit Antigravity (including system tray) and relaunch via launch-antigravity-cdp.cmd.';
       }
     } else if (lastStatusKind === 'host-missing-cdp-flag') {
       status = 'host-missing-cdp-flag';
-      hint = 'Antigravity.exe is running without reachable TCP CDP port. Reopen via taskbar shortcut or launch-antigravity-cdp.cmd.';
+      hint = 'Antigravity.exe is running without CDP enabled. Fully quit Antigravity (including system tray) and relaunch via launch-antigravity-cdp.cmd.';
     }
     if (status !== lastStatusKind) {
       log(status === 'host-missing-cdp-flag' ? 'WARN' : 'INFO', `Daemon state -> ${status}`, hint ? { hint } : null);
@@ -584,12 +645,18 @@ async function pollOnce() {
     try {
       const probe = await sessionPool.eval(
         page.webSocketDebuggerUrl,
-        '(() => { const api = window.__AG_LG || window.__AG_LG_PROTO; return { ready: document.readyState === "complete" && Boolean(document.body), disabled: Boolean(window.__AG_LG_DISABLED), ver: api?.version || null, mode: api?.getStatus?.().mode || null, bridgeClaimable: typeof window.__AG_LG_CLAIM_BRIDGE === "function", bridgeConnected: Boolean(api?.getStatus?.().hostBridge) }; })()',
+        '(() => { const api = window.__AG_LG || window.__AG_LG_PROTO; return { ready: document.readyState === "complete" && Boolean(document.body), hasElectronHost: typeof window.electronNative === "object" && window.electronNative !== null, disabled: Boolean(window.__AG_LG_DISABLED), ver: api?.version || null, mode: api?.getStatus?.().mode || null, bridgeConnected: Boolean(api?.getStatus?.().hostBridge) }; })()',
         false,
         6000
       );
       if (!probe || !probe.ready) {
         targetSummaries.push({ id: page.id, title: page.title, status: 'loading' });
+        continue;
+      }
+      if (!probe.hasElectronHost) {
+        stopBridgeLoop(tKey);
+        injectedByTarget.delete(tKey);
+        targetSummaries.push({ id: page.id, title: page.title, status: 'skipped-non-host' });
         continue;
       }
       if (probe.disabled) {
@@ -599,13 +666,12 @@ async function pollOnce() {
         continue;
       }
       const prev = injectedByTarget.get(tKey);
-      const needsInject = !probe.ver || probe.ver !== payload.version || !prev || prev.sha256 !== payload.sha256;
+      const bridgeMissing = !bridgeLoops.has(tKey) || !probe.bridgeConnected;
+      const needsInject = !probe.ver || probe.ver !== payload.version || !prev || prev.sha256 !== payload.sha256 || bridgeMissing;
       if (needsInject) {
-        stopBridgeLoop(tKey);
-        const res = await sessionPool.eval(page.webSocketDebuggerUrl, payload.code, false, 12000);
+        const { status: res, bridgeOk } = await injectAndAttachBridge(tKey, page.webSocketDebuggerUrl, payload.code);
         injectedByTarget.set(tKey, { sha256: payload.sha256, version: payload.version });
         targetErrors.delete(tKey);
-        const bridgeOk = await claimAndStartBridge(tKey, page.webSocketDebuggerUrl);
         log('INFO', 'Injected Liquid Glass into window', {
           port: cdp.port,
           title: page.title,
@@ -617,9 +683,6 @@ async function pollOnce() {
         targetSummaries.push({ id: page.id, title: page.title, version: res?.version || payload.version, mode: res?.mode, hostBridge: bridgeOk, status: 'injected' });
       } else {
         targetErrors.delete(tKey);
-        if (probe.bridgeClaimable && !bridgeLoops.has(tKey)) {
-          await claimAndStartBridge(tKey, page.webSocketDebuggerUrl);
-        }
         targetSummaries.push({ id: page.id, title: page.title, version: probe.ver, mode: probe.mode, hostBridge: bridgeLoops.has(tKey), status: 'active' });
       }
     } catch (err) {
