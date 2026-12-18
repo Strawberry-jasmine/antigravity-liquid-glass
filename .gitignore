@@ -1,0 +1,24 @@
+# Runtime state, logs, PID and control locks (never commit)
+.runtime/
+*.pid
+*.log
+*.tmp
+*.tmp.*
+*.bak
+
+# Dependencies (project is zero-dependency)
+node_modules/
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Local scratch & ad-hoc root captures
+scratch/
+/*.png
+/*.jpg
+/*.jpeg
+/*.webp
